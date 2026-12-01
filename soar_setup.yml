@@ -68,14 +68,15 @@
     # When set, dnsdist takes soar_port and routes by zone name to one soar
     # instance per zone on loopback: main zone on soar_backend_port, extra
     # zone i (0-based) on soar_backend_port + 1 + i. Same key for all zones.
-    soar_extra_zones: []
+    # Host or -e value wins: play vars would override the inventory, so take it with a default here.
+    soar_zones_extra: "{{ soar_extra_zones | default([]) }}"
     soar_backend_port: 5310
     # dnsdist: queries per second allowed from one source address (0 = off),
     # and how long it waits for soar (seconds) before giving up on a query.
     soar_dnsdist_max_qps: 1000
     soar_dnsdist_timeout: 5
-    soar_multizone: "{{ soar_extra_zones | length > 0 }}"
-    soar_all_zones: "{{ [soar_zone] + soar_extra_zones }}"
+    soar_multizone: "{{ soar_zones_extra | length > 0 }}"
+    soar_all_zones: "{{ [soar_zone] + soar_zones_extra }}"
     # Destination ports soar may open (IMAP/SMTP/HTTPS of chatmail relays).
     soar_allow_ports: "143,443,465,587,993"
     # Name server the zone is delegated to (its A record must be this server).
@@ -105,9 +106,9 @@
     - name: Check the extra zones
       ansible.builtin.assert:
         that:
-          - soar_extra_zones is sequence and soar_extra_zones is not string
+          - soar_zones_extra is sequence and soar_zones_extra is not string
           - soar_all_zones | unique | length == soar_all_zones | length
-          - soar_extra_zones | select('match', '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\\.[A-Za-z0-9-]+$') | list | length == soar_extra_zones | length
+          - soar_zones_extra | select('match', '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\\.[A-Za-z0-9-]+$') | list | length == soar_zones_extra | length
         fail_msg: "soar_extra_zones must be a list of distinct zone names, none equal to soar_zone"
 
     # dnsdist takes the first matching rule, so one zone inside another would
@@ -305,7 +306,7 @@
         {{ soar_zone_units.files | map(attribute='path') | map('basename')
            | difference(soar_wanted_units) | list }}
       vars:
-        soar_wanted_units: "{{ range(soar_extra_zones | length) | map('regex_replace', '^(.*)$', 'soar-zone\\1.service') | list if soar_multizone | bool else [] }}"
+        soar_wanted_units: "{{ range(soar_zones_extra | length) | map('regex_replace', '^(.*)$', 'soar-zone\\1.service') | list if soar_multizone | bool else [] }}"
 
     - name: soar.service
       ansible.builtin.template:
@@ -325,7 +326,7 @@
       vars:
         soar_unit_zone: "{{ item }}"
         soar_unit_listen: "127.0.0.1:{{ soar_backend_port + 1 + idx }}"
-      loop: "{{ soar_extra_zones }}"
+      loop: "{{ soar_zones_extra }}"
       loop_control: { index_var: idx }
       notify: restart soar zones
 
@@ -358,7 +359,7 @@
         enabled: yes
         state: started
         daemon_reload: yes
-      loop: "{{ soar_extra_zones }}"
+      loop: "{{ soar_zones_extra }}"
       loop_control: { index_var: idx }
       ignore_errors: "{{ ansible_check_mode }}"   # --check: the unit file does not exist yet
 
@@ -476,7 +477,7 @@
         echo "{{ item }}: soar $a, $d"
       args:
         executable: /bin/bash
-      loop: "{{ soar_extra_zones }}"
+      loop: "{{ soar_zones_extra }}"
       register: soar_extra_checks
       changed_when: false
       failed_when: false
@@ -498,7 +499,7 @@
             {{ ('extra zones (dnsdist on :' ~ soar_port ~ '): ' ~ soar_extra_checks.results | map(attribute='stdout') | join('; '))
                if soar_multizone | bool else 'single zone (no dnsdist)' }}
           - "Velta link: velta://tunnel?v=1&zone={{ soar_zone }}&key={{ soar_pubkey.stdout | replace('+', '-') | replace('/', '_') | regex_replace('=+$', '') }}"
-          - "{{ 'Velta links of the extra zones: ' ~ (soar_extra_zones | map('regex_replace', '^(.*)$', 'velta://tunnel?v=1&zone=\\1&key=' ~ (soar_pubkey.stdout | replace('+', '-') | replace('/', '_') | regex_replace('=+$', ''))) | join('  ')) if soar_multizone | bool else '' }}"
+          - "{{ 'Velta links of the extra zones: ' ~ (soar_zones_extra | map('regex_replace', '^(.*)$', 'velta://tunnel?v=1&zone=\\1&key=' ~ (soar_pubkey.stdout | replace('+', '-') | replace('/', '_') | regex_replace('=+$', ''))) | join('  ')) if soar_multizone | bool else '' }}"
 
   handlers:
     - name: restart soar-firewall
@@ -529,7 +530,7 @@
         name: soar-zone{{ idx }}.service
         state: restarted
         daemon_reload: yes
-      loop: "{{ soar_extra_zones }}"
+      loop: "{{ soar_zones_extra }}"
       loop_control: { index_var: idx }
       ignore_errors: "{{ ansible_check_mode }}"   # --check: unit file not written
       listen: restart soar
