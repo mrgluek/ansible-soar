@@ -1,0 +1,12 @@
+---
+# Included by soar_setup.yml for one extra-zone unit (item) that is no longer wanted.
+- name: Stop and disable {{ item }}
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: no
+    state: stopped
+
+- name: Remove {{ item }}
+  ansible.builtin.file:
+    path: /etc/systemd/system/{{ item }}
+    state: absent

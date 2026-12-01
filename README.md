@@ -79,3 +79,31 @@ the file, `/etc/soar/extra.txt` is removed and so is the access.
 ## License
 
 MIT
+
+## More than one zone on a host
+
+soar serves one zone and one UDP address, and the host has one public IP.
+`soar_extra_zones` (default empty = nothing below happens) adds zones:
+
+```sh
+ansible-playbook -i inventory.ini soar_setup.yml -l ns.example.net -e '{"soar_extra_zones":["t2.example.org"]}'
+# or soar_extra_zones=["t2.example.org"] on the host line
+```
+
+- the main soar moves to `127.0.0.1:5310`; each extra zone gets its own
+  `soar-zone<N>.service` on `127.0.0.1:5311+N`, same key and flags;
+- [dnsdist](https://dnsdist.org) (Ubuntu/Debian package) takes UDP 5302, where
+  soar was, so the firewall redirect 53 → 5302 is unchanged. It sends a query
+  to the instance whose zone is a suffix of the name and answers REFUSED to
+  everything else. No recursion, no cache, no health probes, no query log;
+  `soar_dnsdist_max_qps` (default 1000 per source address, 0 = off) drops
+  floods, `soar_dnsdist_timeout` (5 s) bounds a wait for soar;
+- the same key serves every zone, so each zone's Velta link only differs in
+  `zone=`; delegate each extra zone (`<zone> NS <server>`) like the main one;
+- zones must not lie inside each other (checked);
+- `soar-stats` keeps working: queries are counted before the redirect as
+  before, answers (now sent by dnsdist) by source port 5302. Numbers are per
+  host, not per zone;
+- going back: remove `soar_extra_zones` and re-run. dnsdist is stopped and
+  disabled, extra units removed, soar listens on `:5302` again.
+

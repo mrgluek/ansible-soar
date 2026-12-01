@@ -63,6 +63,19 @@
     # soar listens here; public port 53 is redirected to it, so soar needs no
     # root and nothing else on the box has to give up port 53 on loopback.
     soar_port: 5302
+    # Optional extra tunnel zones served by this host (default: none = one
+    # zone, soar listens on soar_port itself, nothing below is touched).
+    # When set, dnsdist takes soar_port and routes by zone name to one soar
+    # instance per zone on loopback: main zone on soar_backend_port, extra
+    # zone i (0-based) on soar_backend_port + 1 + i. Same key for all zones.
+    soar_extra_zones: []
+    soar_backend_port: 5310
+    # dnsdist: queries per second allowed from one source address (0 = off),
+    # and how long it waits for soar (seconds) before giving up on a query.
+    soar_dnsdist_max_qps: 1000
+    soar_dnsdist_timeout: 5
+    soar_multizone: "{{ soar_extra_zones | length > 0 }}"
+    soar_all_zones: "{{ [soar_zone] + soar_extra_zones }}"
     # Destination ports soar may open (IMAP/SMTP/HTTPS of chatmail relays).
     soar_allow_ports: "143,443,465,587,993"
     # Name server the zone is delegated to (its A record must be this server).
@@ -88,6 +101,23 @@
           - ansible_facts.os_family == 'Debian'
           - ansible_facts.architecture in soar_goarch_map
         fail_msg: "Set soar_zone for {{ inventory_hostname }} (Debian/Ubuntu, x86_64/aarch64/armv7l only)"
+
+    - name: Check the extra zones
+      ansible.builtin.assert:
+        that:
+          - soar_extra_zones is sequence and soar_extra_zones is not string
+          - soar_all_zones | unique | length == soar_all_zones | length
+          - soar_extra_zones | select('match', '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\\.[A-Za-z0-9-]+$') | list | length == soar_extra_zones | length
+        fail_msg: "soar_extra_zones must be a list of distinct zone names, none equal to soar_zone"
+
+    # dnsdist takes the first matching rule, so one zone inside another would
+    # silently shadow it.
+    - name: Check that no zone lies inside another
+      ansible.builtin.assert:
+        that: item[0] == item[1] or not (item[0] | lower).endswith('.' ~ (item[1] | lower))
+        fail_msg: "{{ item[0] }} is inside {{ item[1] }}; zones must not overlap"
+      loop: "{{ soar_all_zones | product(soar_all_zones) | list }}"
+      loop_control: { label: "{{ item[0] }} / {{ item[1] }}" }
 
     - name: Check the relay list
       ansible.builtin.assert:
@@ -241,12 +271,63 @@
         - soar-stats-collect.timer
       notify: restart soar-firewall
 
+    # Back to a single zone: stop dnsdist (it holds soar_port, which soar
+    # takes back when it restarts below) and the extra instances. Only when
+    # the marker from a multi-zone run exists, so single-zone hosts that
+    # never had this are not touched.
+    - name: Multi-zone marker
+      ansible.builtin.stat:
+        path: /etc/soar/multizone
+      register: soar_multizone_marker
+
+    - name: Leave multi-zone mode
+      when: not soar_multizone | bool and soar_multizone_marker.stat.exists
+      block:
+        - name: Stop and disable dnsdist
+          ansible.builtin.systemd_service:
+            name: dnsdist.service
+            enabled: no
+            state: stopped
+        - name: Remove the multi-zone marker
+          ansible.builtin.file:
+            path: /etc/soar/multizone
+            state: absent
+
+    - name: Find installed extra-zone units
+      ansible.builtin.find:
+        paths: /etc/systemd/system
+        patterns: soar-zone*.service
+      register: soar_zone_units
+
+    - name: Stop and remove extra-zone units that are no longer wanted
+      ansible.builtin.include_tasks: zone_unit_remove.yml
+      loop: >-
+        {{ soar_zone_units.files | map(attribute='path') | map('basename')
+           | difference(soar_wanted_units) | list }}
+      vars:
+        soar_wanted_units: "{{ range(soar_extra_zones | length) | map('regex_replace', '^(.*)$', 'soar-zone\\1.service') | list if soar_multizone | bool else [] }}"
+
     - name: soar.service
       ansible.builtin.template:
         src: soar.service.j2
         dest: /etc/systemd/system/soar.service
         mode: "0644"
+      vars:
+        soar_unit_zone: "{{ soar_zone }}"
+        soar_unit_listen: "{{ '127.0.0.1:' ~ soar_backend_port if soar_multizone | bool else ':' ~ soar_port }}"
       notify: restart soar
+
+    - name: soar-zone units, one soar instance per extra zone
+      ansible.builtin.template:
+        src: soar.service.j2
+        dest: /etc/systemd/system/soar-zone{{ idx }}.service
+        mode: "0644"
+      vars:
+        soar_unit_zone: "{{ item }}"
+        soar_unit_listen: "127.0.0.1:{{ soar_backend_port + 1 + idx }}"
+      loop: "{{ soar_extra_zones }}"
+      loop_control: { index_var: idx }
+      notify: restart soar zones
 
     - name: Traffic counters (nftables)
       when: soar_stats | bool
@@ -271,6 +352,16 @@
         daemon_reload: yes
       loop: [soar-firewall.service, soar-firewall-resolv.path, soar-relays.timer, soar.service]
 
+    - name: Enable the extra-zone soar instances
+      ansible.builtin.systemd_service:
+        name: soar-zone{{ idx }}.service
+        enabled: yes
+        state: started
+        daemon_reload: yes
+      loop: "{{ soar_extra_zones }}"
+      loop_control: { index_var: idx }
+      ignore_errors: "{{ ansible_check_mode }}"   # --check: the unit file does not exist yet
+
     - name: Enable or disable traffic stats
       ansible.builtin.systemd_service:
         name: "{{ item }}"
@@ -280,6 +371,42 @@
 
     - name: Apply pending restarts before checking
       ansible.builtin.meta: flush_handlers
+
+    # dnsdist comes after the flush on purpose: soar has to give up
+    # soar_port (restart onto loopback) before dnsdist can bind it. The
+    # config is written before the package is installed, with the old config
+    # kept on conflict, so the package never starts dnsdist on its default
+    # 127.0.0.1:53 (which would clash with a local resolver such as Unbound).
+    - name: dnsdist (zone router, multi-zone only)
+      when: soar_multizone | bool
+      block:
+        - name: dnsdist config directory
+          ansible.builtin.file:
+            path: /etc/dnsdist
+            state: directory
+            mode: "0755"
+        - name: dnsdist.conf
+          ansible.builtin.template:
+            src: dnsdist.conf.j2
+            dest: /etc/dnsdist/dnsdist.conf
+            mode: "0644"
+          notify: restart dnsdist
+        - name: Install dnsdist
+          ansible.builtin.apt:
+            name: dnsdist
+            state: present
+            dpkg_options: force-confold,force-confdef
+        - name: Multi-zone marker
+          ansible.builtin.copy:
+            content: "{{ soar_all_zones | join('\n') }}\n"
+            dest: /etc/soar/multizone
+            mode: "0644"
+        - name: Enable dnsdist
+          ansible.builtin.systemd_service:
+            name: dnsdist.service
+            enabled: yes
+            state: started
+          ignore_errors: "{{ ansible_check_mode }}"   # --check: not installed yet
 
     # Fill the relay set on a fresh server; later the timer keeps it fresh.
     - name: Count relay addresses
@@ -333,6 +460,28 @@
       changed_when: false
       check_mode: false
 
+    # Informational, per extra zone: does soar answer for it, and is the
+    # delegation in place. Never fails the run (a zone is added here before
+    # its NS record exists).
+    - name: Check the extra zones
+      when: soar_multizone | bool
+      delegate_to: localhost
+      become: no
+      ansible.builtin.shell: |
+        if dig +norec +time=3 +tries=2 @{{ ansible_facts.default_ipv4.address }} soar-check.{{ item }} TXT \
+            | awk '/status: NOERROR/ {n=1} /flags: qr aa/ {a=1} END {exit !(n && a)}'; then a="answers"; else a="NO ANSWER"; fi
+        parent=$(dig +short NS {{ item.split('.', 1)[1] }} | head -1)
+        d=$(dig +norec +noall +authority +answer +time=3 NS {{ item }} @"$parent" | awk '$4 == "NS" {print $5}' | grep -cx '{{ soar_ns }}.' || true)
+        if [ "$d" -gt 0 ]; then d="delegation OK"; else d="DELEGATION MISSING ({{ item }} NS {{ soar_ns }})"; fi
+        echo "{{ item }}: soar $a, $d"
+      args:
+        executable: /bin/bash
+      loop: "{{ soar_extra_zones }}"
+      register: soar_extra_checks
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
     - name: Summary
       ansible.builtin.debug:
         msg:
@@ -345,7 +494,11 @@
                else 'DELEGATION MISSING - add in the parent zone: ' ~ soar_zone ~ ' NS ' ~ soar_ns
                     ~ '  and  ' ~ soar_ns ~ ' A ' ~ ansible_facts.default_ipv4.address ~ ' (DNS only, not proxied)' }}
           - "public key: {{ soar_pubkey.stdout }}"
+          - >-
+            {{ ('extra zones (dnsdist on :' ~ soar_port ~ '): ' ~ soar_extra_checks.results | map(attribute='stdout') | join('; '))
+               if soar_multizone | bool else 'single zone (no dnsdist)' }}
           - "Velta link: velta://tunnel?v=1&zone={{ soar_zone }}&key={{ soar_pubkey.stdout | replace('+', '-') | replace('/', '_') | regex_replace('=+$', '') }}"
+          - "{{ 'Velta links of the extra zones: ' ~ (soar_extra_zones | map('regex_replace', '^(.*)$', 'velta://tunnel?v=1&zone=\\1&key=' ~ (soar_pubkey.stdout | replace('+', '-') | replace('/', '_') | regex_replace('=+$', ''))) | join('  ')) if soar_multizone | bool else '' }}"
 
   handlers:
     - name: restart soar-firewall
@@ -370,6 +523,22 @@
         name: soar.service
         state: restarted
         daemon_reload: yes
+
+    - name: restart soar zones
+      ansible.builtin.systemd_service:
+        name: soar-zone{{ idx }}.service
+        state: restarted
+        daemon_reload: yes
+      loop: "{{ soar_extra_zones }}"
+      loop_control: { index_var: idx }
+      ignore_errors: "{{ ansible_check_mode }}"   # --check: unit file not written
+      listen: restart soar
+
+    - name: restart dnsdist
+      ansible.builtin.systemd_service:
+        name: dnsdist.service
+        state: restarted
+      ignore_errors: "{{ ansible_check_mode }}"
 
     - name: refresh relays
       ansible.builtin.systemd_service:

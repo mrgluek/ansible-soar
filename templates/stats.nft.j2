@@ -24,6 +24,12 @@ table inet soarstats {
 	chain out {
 		type filter hook output priority 0; policy accept;
 		meta skuid "soar" ip daddr != 127.0.0.0/8 meta l4proto udp update @a4 { ip daddr }
+{% if soar_multizone | bool %}
+		# Several zones: dnsdist sends the answers, not soar. It binds its
+		# socket as root before dropping privileges, so skuid would not match;
+		# its source port does.
+		udp sport {{ soar_port }} ip daddr != 127.0.0.0/8 update @a4 { ip daddr }
+{% endif %}
 		meta skuid "soar" ip daddr != 127.0.0.0/8 tcp flags & (syn | ack) == syn update @rc4 { ip daddr }
 		meta skuid "soar" ip daddr != 127.0.0.0/8 meta l4proto tcp update @rb4 { ip daddr }
 		meta skuid "soar" ip daddr != 127.0.0.0/8 meta l4proto tcp ct mark set 0x50a7

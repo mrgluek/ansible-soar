@@ -1,0 +1,29 @@
+-- {{ ansible_managed }}
+-- Zone router in front of the soar instances: public UDP 53 is redirected to
+-- port {{ soar_port }} (soar-firewall), dnsdist picks the soar instance by zone
+-- name. Not a resolver: no recursion, no cache (tunnel answers must never be
+-- served twice), anything outside the zones gets REFUSED.
+
+-- soar is UDP only; dnsdist also opens the TCP port, nothing opens it publicly. The default ACL only allows private ranges.
+addLocal("0.0.0.0:{{ soar_port }}")
+setACL({"0.0.0.0/0", "::/0"})
+
+setSecurityPollSuffix("")          -- no outgoing security-status lookups
+setMaxUDPOutstanding(10240)
+setUDPTimeout({{ soar_dnsdist_timeout }})
+
+{% for zone in soar_all_zones %}
+-- {{ zone }}
+srv{{ loop.index0 }} = newServer({address="127.0.0.1:{{ soar_backend_port + loop.index0 }}", pool="z{{ loop.index0 }}"})
+srv{{ loop.index0 }}:setUp()       -- no health probes: soar answers none of the usual ones
+{% endfor %}
+
+{% if soar_dnsdist_max_qps | int > 0 %}
+addAction(MaxQPSIPRule({{ soar_dnsdist_max_qps }}, 32, 48), DropAction())
+{% endif %}
+{% for zone in soar_all_zones %}
+zone{{ loop.index0 }} = newSuffixMatchNode()
+zone{{ loop.index0 }}:add("{{ zone }}")
+addAction(SuffixMatchNodeRule(zone{{ loop.index0 }}), PoolAction("z{{ loop.index0 }}"))
+{% endfor %}
+addAction(AllRule(), RCodeAction(DNSRCode.REFUSED))

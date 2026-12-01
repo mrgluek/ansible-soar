@@ -1,6 +1,6 @@
 # {{ ansible_managed }}
 [Unit]
-Description=soar DNS tunnel server
+Description=soar DNS tunnel server{{ ' (' ~ soar_unit_zone ~ ')' if soar_unit_zone != soar_zone else '' }}
 After=network-online.target soar-firewall.service
 Wants=network-online.target
 # Never run without the egress firewall.
@@ -8,7 +8,7 @@ Requires=soar-firewall.service
 
 [Service]
 User=soar
-ExecStart=/usr/local/bin/soar-server -zone {{ soar_zone }} -key-file /etc/soar/key -listen :{{ soar_port }} -allow-ports {{ soar_allow_ports }}
+ExecStart=/usr/local/bin/soar-server -zone {{ soar_unit_zone }} -key-file /etc/soar/key -listen {{ soar_unit_listen }} -allow-ports {{ soar_allow_ports }}
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes
